@@ -277,20 +277,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-        private fun saveMergedMotionPhoto(photoFile: File, videoFile: File) {
+            private fun saveMergedMotionPhoto(photoFile: File, videoFile: File) {
         try {
             val photoBytes = photoFile.readBytes()
             val videoBytes = videoFile.readBytes()
             val videoSize = videoBytes.size
 
-            // Chữ ký đuôi chuẩn Samsung Motion Photo (16 bytes: "MotionPhoto_Data")
-            val samsungMarker = "MotionPhoto_Data".toByteArray(Charsets.US_ASCII)
-            // Tổng kích thước phần video + 16 byte chữ ký đuôi Samsung
-            val totalOffset = videoSize + samsungMarker.size
+            // 1. Tạo khối dữ liệu chuẩn Samsung SEFT (MotionPhoto_Data)
+            val keyName = "MotionPhoto_Data".toByteArray(Charsets.US_ASCII) // 16 bytes
+            val dataType = 0x0A30 // Loại dữ liệu Motion Photo của Samsung
+            val entryHeaderLen = 8 + keyName.size // 4 bytes flags + 4 bytes keyLen + 16 bytes key = 24 bytes
+            val totalDataBlockLen = entryHeaderLen + videoSize
 
-            val templateB64 = "PHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyI+PHJkZjpSREYgeG1sbnM6cmRmPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5LzAyLzIyLXJkZi1zeW50YXgtbnMjIj48cmRmOkRlc2NyaXB0aW9uIHJkZjphYm91dD0iIiB4bWxuczpHQ2FtZXJhPSJodHRwOi8vbnMuZ29vZ2xlLmNvbS9waG90b3MvMS4wL2NhbWVyYS8iIEdDYW1lcmE6TW90aW9uUGhvdG89IjEiIEdDYW1lcmE6TW90aW9uUGhvdG9WZXJzaW9uPSIxIiBHQ2FtZXJhOk1vdGlvblBob3RvUHJlc2VudGF0aW9uVGltZXN0YW1wVXM9IjE1MDAwMDAiIEdDYW1lcmE6TWljcm9WaWRlbz0iMSIgR0NhbWVyYTpNaWNyb1ZpZGVvVmVyc2lvbj0iMSIgR0NhbWVyYTpNaWNyb1ZpZGVvT2Zmc2V0PSJTSVpFX1BMQUNFSE9MREVSFiIgR0NhbWVyYTpNaWNyb1ZpZGVvUHJlc2VudGF0aW9uVGltZXN0YW1wVXM9IjE1MDAwMDAiLz48L3JkZjpSREY+PC94OnhtcG1ldGE+"
+            val seftOut = java.io.ByteArrayOutputStream()
+            // Ghi phần dữ liệu chính (SEF Data Block)
+            writeIntLE(seftOut, 0) // Flags
+            writeIntLE(seftOut, keyName.size)
+            seftOut.write(keyName)
+            seftOut.write(videoBytes)
+
+            // Ghi bảng chỉ mục Samsung SEF Header (SEFH)
+            val sefhStart = seftOut.size()
+            seftOut.write("SEFH".toByteArray(Charsets.US_ASCII))
+            writeIntLE(seftOut, 107) // Phiên bản SEF
+            writeIntLE(seftOut, 1)   // Số lượng mục (1 mục MotionPhoto_Data)
+
+            // Mô tả mục (Entry info: 12 bytes)
+            writeShortLE(seftOut, 0)        // Sub-type
+            writeShortLE(seftOut, dataType) // Type 0x0A30
+            writeIntLE(seftOut, totalDataBlockLen) // Offset tính ngược từ SEFH về đầu khối dữ liệu
+            writeIntLE(seftOut, totalDataBlockLen) // Độ dài toàn bộ khối dữ liệu
+
+            // Ghi chân trang kết thúc chuẩn Samsung (SEFT)
+            val tableLen = seftOut.size() - sefhStart
+            writeIntLE(seftOut, tableLen)
+            seftOut.write("SEFT".toByteArray(Charsets.US_ASCII))
+            val samsungTrailerBytes = seftOut.toByteArray()
+
+            // 2. Tạo thẻ XMP chuẩn Motion Photo V2 ở đầu file (tính tổng phần đuôi sau JPEG)
+            val totalAppendedSize = samsungTrailerBytes.size
+            val templateB64 = "PHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyI+PHJkZjpSREYgeG1sbnM6cmRmPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5LzAyLzIyLXJkZi1zeW50YXgtbnMjIj48cmRmOkRlc2NyaXB0aW9uIHJkZjphYm91dD0iIiB4bWxuczpHQ2FtZXJhPSJodHRwOi8vbnMuZ29vZ2xlLmNvbS9waG90b3MvMS4wL2NhbWVyYS8iIHhtbG5zOkNvbnRhaW5lcj0iaHR0cDovL25zLmdvb2dsZS5jb20vcGhvdG9zLzEuMC9jb250YWluZXIvIiB4bWxuczpJdGVtPSJodHRwOi8vbnMuZ29vZ2xlLmNvbS9waG90b3MvMS4wL2NvbnRhaW5lci9pdGVtLyIgR0NhbWVyYTpNb3Rpb25QaG90bz0iMSIgR0NhbWVyYTpNb3Rpb25QaG90b1ZlcnNpb249IjEiIEdDYW1lcmE6TW90aW9uUGhvdG9QcmVzZW50YXRpb21UaW1lc3RhbXBVcz0iMTUwMDAwMCI+PENvbnRhaW5lcjpEaXJlY3Rvcnk+PHJkZjpTZXE+PHJkZjpsaSByZGY6cGFyc2VUeXBlPSJSZXNvdXJjZSI+PENvbnRhaW5lcjpJdGVtIEl0ZW06TWltZT0iaW1hZ2UvanBlZyIgSXRlbTpTZW1hbnRpYz0iUHJpbWFyeSIvPjwvcmRmOmxpPjxyZGY6bGkgcmRmOnBhcnNlVHlwZT0iUmVzb3VyY2UiPjxDb250YWluZXI6SXRlbSBJdGVtOk1pbWU9InZpZGVvL21wNCIgSXRlbTpTZW1hbnRpYz0iTW90aW9uUGhvdG8iIEl0ZW06TGVuZ3RoPSJTSVpFX1BMQUNFSE9MREVSFiIgSXRlbTpQYWRkaW5nPSIwIi8+PC9yZGY6bGk+PC9yZGY6U2VxPjwvQ29udGFpbmVyOkRpcmVjdG9yeT48L3JkZjpEZXNjcmlwdGlvbj48L3JkZjpSREY+PC94OnhtcG1ldGE+"
             val rawXml = String(Base64.decode(templateB64, Base64.DEFAULT), Charsets.UTF_8)
-                .replace("SIZE_PLACEHOLDER\u0016", totalOffset.toString())
+                .replace("SIZE_PLACEHOLDER\u0016", totalAppendedSize.toString())
 
             val xmpHeader = rawXml.toByteArray(Charsets.UTF_8)
             val namespaceBytes = Base64.decode("aHR0cDovL25zLmFkb2JlLmNvbS94YXAvMS4wLwA=", Base64.DEFAULT)
@@ -306,26 +334,20 @@ class MainActivity : AppCompatActivity() {
             val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
             uri?.let {
                 contentResolver.openOutputStream(it)?.use { out ->
-                    // 1. Ghi 2 byte mở đầu JPEG (FF D8)
                     out.write(photoBytes, 0, 2)
-                    // 2. Ghi thẻ XMP chuẩn Google/Samsung
                     out.write(0xFF)
                     out.write(0xE1)
                     out.write((xmpSegmentLength shr 8) and 0xFF)
                     out.write(xmpSegmentLength and 0xFF)
                     out.write(namespaceBytes)
                     out.write(xmpHeader)
-                    // 3. Ghi toàn bộ dữ liệu ảnh JPEG gốc
                     out.write(photoBytes, 2, photoBytes.size - 2)
-                    // 4. Ghi nhãn nhận diện Samsung MotionPhoto_Data trước luồng video
-                    out.write(samsungMarker)
-                    // 5. Ghi luồng video MP4
-                    out.write(videoBytes)
+                    out.write(samsungTrailerBytes)
                 }
             }
 
             runOnUiThread {
-                Toast.makeText(this, "Đã lưu Live Photo (${videoSize / 1024}KB)!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Đã lưu Live Photo Samsung (${videoSize / 1024}KB)!", Toast.LENGTH_SHORT).show()
             }
         } catch (e: Exception) {
             runOnUiThread {
@@ -339,6 +361,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun writeIntLE(out: java.io.ByteArrayOutputStream, value: Int) {
+        out.write(value and 0xFF)
+        out.write((value shr 8) and 0xFF)
+        out.write((value shr 16) and 0xFF)
+        out.write((value shr 24) and 0xFF)
+    }
+
+    private fun writeShortLE(out: java.io.ByteArrayOutputStream, value: Int) {
+        out.write(value and 0xFF)
+        out.write((value shr 8) and 0xFF)
+    }
+
 
     private fun cleanupTempFiles(vararg files: File) {
         files.forEach { if (it.exists()) it.delete() }
