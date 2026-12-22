@@ -189,8 +189,8 @@ class MainActivity : AppCompatActivity() {
                 <?xpacket end="w"?>
             """.trimIndent().toByteArray(Charsets.UTF_8)
 
-            val xmpSegmentLength = xmpHeader.size + 2 + 29
             val namespaceBytes = "http://adobe.com".toByteArray(Charsets.UTF_8)
+            val xmpSegmentLength = xmpHeader.size + namespaceBytes.size + 2
 
             val fileName = "IMG_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.jpg"
             val contentValues = ContentValues().apply {
@@ -237,6 +237,12 @@ class MainActivity : AppCompatActivity() {
     private fun allPermissionsGranted() = ContextCompat.checkSelfPermission(
         this, Manifest.permission.CAMERA
     ) == PackageManager.PERMISSION_GRANTED
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cameraExecutor.shutdown()
+    }
+}
 
     override fun onDestroy() {
         super.onDestroy()
