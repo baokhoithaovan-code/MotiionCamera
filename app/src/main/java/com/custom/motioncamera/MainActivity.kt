@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.Size
+import android.view.Surface
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -32,10 +33,10 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private var imageCapture: ImageCapture? = null
-    private var imageAnalysis: ImageAnalysis? = null
     private lateinit var cameraExecutor: ExecutorService
 
     @Volatile private var isCapturing = false
+    @Volatile private var isEncoding = false
 
     private class EncodedFrame(
         val data: ByteArray,
@@ -45,6 +46,7 @@ class MainActivity : AppCompatActivity() {
 
     private val ringBuffer = ConcurrentLinkedDeque<EncodedFrame>()
     private var videoEncoder: MediaCodec? = null
+    private var encoderSurface: Surface? = null
     private var outputFormat: MediaFormat? = null
     private val bufferDurationUs = 1_500_000L
 
@@ -84,10 +86,12 @@ class MainActivity : AppCompatActivity() {
         cameraProviderFuture.addListener({
             val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
 
+            // 1. Preview màn hình chính
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(binding.viewFinder.surfaceProvider)
             }
 
+            // 2. Ảnh tĩnh độ phân giải tối đa của cảm biến
             val maxResolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                 .build()
@@ -97,35 +101,22 @@ class MainActivity : AppCompatActivity() {
                 .setResolutionSelector(maxResolutionSelector)
                 .build()
 
-            val analysisResolution = ResolutionSelector.Builder()
-                .setResolutionStrategy(
-                    ResolutionStrategy(
-                        Size(1280, 720),
-                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                    )
-                )
-                .build()
-
-            imageAnalysis = ImageAnalysis.Builder()
-                .setResolutionSelector(analysisResolution)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                .build()
-
-            setupVideoEncoder(1280, 720)
-
-            imageAnalysis?.setAnalyzer(cameraExecutor) { imageProxy ->
-                encodeFrameToRingBuffer(imageProxy)
-                imageProxy.close()
-            }
+            // 3. Luồng Preview thứ 2 đẩy thẳng khung hình phần cứng vào MediaCodec Surface (Siêu mượt cho MediaTek)
+            val bufferPreview = setupHardwareBufferPreview()
 
             val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
 
             try {
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
-                    this, cameraSelector, preview, imageCapture, imageAnalysis
-                )
+                if (bufferPreview != null) {
+                    cameraProvider.bindToLifecycle(
+                        this, cameraSelector, preview, imageCapture, bufferPreview
+                    )
+                } else {
+                    cameraProvider.bindToLifecycle(
+                        this, cameraSelector, preview, imageCapture
+                    )
+                }
             } catch (exc: Exception) {
                 Toast.makeText(this, "Lỗi camera: ${exc.message}", Toast.LENGTH_SHORT).show()
             }
@@ -133,76 +124,80 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun setupVideoEncoder(width: Int, height: Int) {
-        try {
+    private fun setupHardwareBufferPreview(): Preview? {
+        return try {
+            val width = 1280
+            val height = 720
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
+
+            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = encoder.createInputSurface()
+            encoder.start()
+
+            videoEncoder = encoder
+            encoderSurface = surface
+            isEncoding = true
+
+            // Chạy luồng nền liên tục rút dữ liệu H.264 đã nén vào RAM
+            cameraExecutor.execute { drainEncoderLoop() }
+
+            val resSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(Size(width, height), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                )
+                .build()
+
+            Preview.Builder()
+                .setResolutionSelector(resSelector)
+                .build()
+                .apply {
+                    setSurfaceProvider { request ->
+                        request.provideSurface(surface, cameraExecutor) { }
+                    }
+                }
         } catch (e: Exception) {
-            e.printStackTrace()
+            null
         }
     }
 
-    private fun encodeFrameToRingBuffer(image: ImageProxy) {
-        val encoder = videoEncoder ?: return
-        try {
-            val inputBufferIndex = encoder.dequeueInputBuffer(0)
-            if (inputBufferIndex >= 0) {
-                val inputBuffer = encoder.getInputBuffer(inputBufferIndex) ?: return
-                inputBuffer.clear()
-
-                val yPlane = image.planes[0].buffer
-                val uPlane = image.planes[1].buffer
-                val vPlane = image.planes[2].buffer
-
-                val ySize = yPlane.remaining()
-                val uSize = uPlane.remaining()
-                val vSize = vPlane.remaining()
-
-                if (inputBuffer.capacity() >= ySize + uSize + vSize) {
-                    inputBuffer.put(yPlane)
-                    inputBuffer.put(vPlane)
-                    inputBuffer.put(uPlane)
-                    val ptsUs = image.imageInfo.timestamp / 1000L
-                    encoder.queueInputBuffer(inputBufferIndex, 0, ySize + uSize + vSize, ptsUs, 0)
-                }
-            }
-
-            val bufferInfo = MediaCodec.BufferInfo()
-            var outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 0)
-            while (outputBufferIndex >= 0) {
-                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+    private fun drainEncoderLoop() {
+        val bufferInfo = MediaCodec.BufferInfo()
+        while (isEncoding) {
+            val encoder = videoEncoder ?: break
+            try {
+                val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10_000L)
+                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     outputFormat = encoder.outputFormat
-                } else if (bufferInfo.size > 0) {
-                    val outBuffer = encoder.getOutputBuffer(outputBufferIndex)
-                    if (outBuffer != null) {
-                        outBuffer.position(bufferInfo.offset)
-                        outBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                        val bytes = ByteArray(bufferInfo.size)
-                        outBuffer.get(bytes)
+                } else if (outIndex >= 0) {
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0) {
+                        val outBuffer = encoder.getOutputBuffer(outIndex)
+                        if (outBuffer != null) {
+                            outBuffer.position(bufferInfo.offset)
+                            outBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                            val bytes = ByteArray(bufferInfo.size)
+                            outBuffer.get(bytes)
 
-                        val frame = EncodedFrame(bytes, bufferInfo.flags, bufferInfo.presentationTimeUs)
-                        ringBuffer.addLast(frame)
+                            val frame = EncodedFrame(bytes, bufferInfo.flags, bufferInfo.presentationTimeUs)
+                            ringBuffer.addLast(frame)
 
-                        val maxKeepUs = if (isCapturing) 3_200_000L else bufferDurationUs
-                        while (ringBuffer.isNotEmpty() &&
-                            (frame.presentationTimeUs - ringBuffer.first.presentationTimeUs) > maxKeepUs
-                        ) {
-                            ringBuffer.removeFirst()
+                            val maxKeepUs = if (isCapturing) 3_200_000L else bufferDurationUs
+                            while (ringBuffer.isNotEmpty() &&
+                                (frame.presentationTimeUs - ringBuffer.first.presentationTimeUs) > maxKeepUs
+                            ) {
+                                ringBuffer.removeFirst()
+                            }
                         }
                     }
+                    encoder.releaseOutputBuffer(outIndex, false)
                 }
-                encoder.releaseOutputBuffer(outputBufferIndex, false)
-                outputBufferIndex = encoder.dequeueOutputBuffer(bufferInfo, 0)
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
     }
 
@@ -226,8 +221,8 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                     binding.viewFinder.postDelayed({
-                        cameraExecutor.execute {
-                            val snapshotFrames = ringBuffer.toTypedArray()
+                        val snapshotFrames = ringBuffer.toTypedArray()
+                        Thread {
                             if (writeFramesToMp4(snapshotFrames, tempVideoFile)) {
                                 saveMergedMotionPhoto(tempPhotoFile, tempVideoFile)
                             } else {
@@ -235,10 +230,10 @@ class MainActivity : AppCompatActivity() {
                                 runOnUiThread {
                                     isCapturing = false
                                     binding.tvStatus.text = "LIVE PHOTO: BẬT (3S)"
-                                    Toast.makeText(this@MainActivity, "Chưa đủ dữ liệu đệm, thử lại!", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(this@MainActivity, "Lỗi tạo video (${snapshotFrames.size} khung)", Toast.LENGTH_SHORT).show()
                                 }
                             }
-                        }
+                        }.start()
                     }, 1500L)
                 }
             }
@@ -349,10 +344,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isEncoding = false
         ringBuffer.clear()
         try {
             videoEncoder?.stop()
             videoEncoder?.release()
+            encoderSurface?.release()
         } catch (_: Exception) {
         }
         cameraExecutor.shutdown()
