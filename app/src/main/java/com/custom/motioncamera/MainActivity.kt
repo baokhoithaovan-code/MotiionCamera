@@ -247,8 +247,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun writeFramesToMp4(frames: Array<EncodedFrame>, outFile: File): Boolean {
         val format = outputFormat ?: videoEncoder?.outputFormat ?: return false
-        val startIndex = frames.indexOfFirst { (it.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 }
-        if (startIndex == -1 || startIndex >= frames.size - 5) return false
+        if (frames.size < 10) return false
+
+        val foundKey = frames.indexOfFirst { (it.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 }
+        val startIndex = if (foundKey != -1 && foundKey < frames.size - 5) foundKey else 0
 
         var muxer: MediaMuxer? = null
         return try {
