@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Vòng viền trắng bên ngoài -->
+    <item>
+        <shape android:shape="oval">
+            <size android:width="80dp" android:height="80dp" />
+            <stroke android:width="4dp" android:color="#FFFFFF" />
+            <solid android:color="#00000000" />
+        </shape>
+    </item>
+    <!-- Lõi tròn trắng đặc bên trong -->
+    <item android:top="7dp" android:bottom="7dp" android:left="7dp" android:right="7dp">
+        <shape android:shape="oval">
+            <solid android:color="#FFFFFF" />
+        </shape>
+    </item>
+</layer-list>
